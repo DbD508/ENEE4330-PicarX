@@ -100,9 +100,13 @@ def main():
                     time.sleep(1.5)
                     
                     torque_vectored_steering(80, 'right')
+                    time.sleep(1.5)
                     torque_vectored_steering(80, 'left')
+                    time.sleep(1.5)
                     torque_vectored_steering(-80, 'right')
+                    time.sleep(1.5)
                     torque_vectored_steering(-80, 'left')
+                    time.sleep(1.5)
                     
     except KeyboardInterrupt:
         print("Stopping obstacle avoidance")
