@@ -1,0 +1,29 @@
+Conceptual Overview & Fuzzy Sets
+If we treat sensor output as a 3-dimensional vector, then we can define:
+Fuzzy sets: If we recast the sensor data to a 3-dimensional vector, where $(L, R, C) \mapsto (x,y,z)$, then we can use the magnitude of this vector to catch cases where the line has sharply turned
+\begin{figure}
+	\caption{Example case of sensor reading explained using a cartesian }
+	\begin{tikzpicture}[
+	x={(-0.7cm,-0.4cm)},
+	y={(1cm,0cm)},
+	z={(0cm,1cm)},
+	>=stealth
+	]
+	% Axes from origin
+	\draw[->] (0,0,0) -- (5,0,0) node[Left] {$x$};
+	\draw[->] (0,0,0) -- (1,3,2) node[Sensor Input];
+	\draw[->] (0,0,0) -- (0,5,0) node[Right] {$y$};
+	\draw[->] (0,0,0) -- (0,0,5) node[Center] {$z$};
+
+	\end{tikzpicture}
+\end{figure}
+
+Navigation Rules:
+Rule 1: IF current magnitude is low AND previous magnitude was High AND left THEN left motor hard reverse AND right motor normal forward AND wheels locked hard right.
+Rule 2: IF current magnitude is low AND previous magnitude was High AND right THEN right motor hard reverse AND left motor normal forward AND wheels locked hard left.
+Rule 3: IF current magnitude is high AND left AND previous magnitude was normal THEN wheels hard left AND Right motor normal forward AND left motor reverse slow.
+Rule 4: IF current magnitude is high AND right AND previous magnitude was normal THEN wheels hard right AND left motor normal forward AND right motor reverse slow.
+Rule 5: IF current magnitude is normal AND center AND previous reading was center THEN both motors normal forward and wheels straight.
+Rule 6: IF current magnitude is normal AND center AND previous reading was right THEN wheels slightly left AND right motor normal forward AND left motor slow forward.
+Rule 7: IF current magnitude is normal AND center AND previous reading was left THEN wheels slightly right AND right motor slow forward AND left motor normal forward.
+Rule 8: IF current magnitude is normal AND right AND previous reading was center THEN wheels right AND right motor slow forward AND left motor normal forward.
