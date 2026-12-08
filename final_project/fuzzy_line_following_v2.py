@@ -234,10 +234,10 @@ y_motor = np.linspace(-2.0, 2.0, 161) 	# Motor Output discretization
 #   (name, (curr_mag, curr_dir, prev_mag, prev_dir), (angle, left_motor, right_motor))
 RULES_3D = [
 
-    ("R1",  ("Low",    None,     "High",   "Left"),   ("Straight",   "HardRev", "SlowFwd")),
-    ("R2",  ("Low",    None,     "High",   "Right"),  ("Straight",    "SlowFwd", "HardRev")),
-    ("R3",  ("High",   "Left",   "Normal", None),     ("HardLeft",    "SlowRev", "NormFwd")),
-    ("R4",  ("High",   "Right",  "Normal", None),     ("HardRight",   "NormFwd", "SlowRev")),
+    ("R1",  ("Low",    None,     "High",   "Left"),   ("HardRight",   "HardRev", "NormFwd")),
+    ("R2",  ("Low",    None,     "High",   "Right"),  ("HardLeft",    "NormFwd", "HardRev")),
+    ("R3",  ("High",   "Left",   "Normal", None),     ("Straight",    "NormRev", "NormFwd")),
+    ("R4",  ("High",   "Right",  "Normal", None),     ("Straight",   "NormFwd", "NormRev")),
     ("R5",  ("Normal", "Center", None,     "Center"), ("Straight",    "NormFwd", "NormFwd")),
     ("R6",  ("Normal", "Center", None,     "Right"),  ("SlightLeft",  "SlowFwd", "NormFwd")),
     ("R7",  ("Normal", "Center", None,     "Left"),   ("SlightRight", "NormFwd", "SlowFwd")),
