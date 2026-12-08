@@ -361,7 +361,7 @@ WHEELBASE = 9.5        # cm, front-to-rear axle distance
 TRACK_WIDTH = 11.5     # cm, distance between left and right rear wheels
 SENSOR_AHEAD = 12.0    # cm, rear axle to sensor bar
 K_SPEED = 0.9          # cm/s per % power
-K_TORQUE_VEC = 0.45    # empirical differential-drive yaw effectiveness (0.0=pure Ackermann, 1.0=ideal skid-steer)
+K_TORQUE_VEC = 0.45    # differential-drive yaw effectiveness (0.0=pure Ackermann, 1.0=ideal skid-steer)
 SERVO_TAU = 0.08       # s, steering servo lag
 SUB = 10               # integration substeps per control step
 
