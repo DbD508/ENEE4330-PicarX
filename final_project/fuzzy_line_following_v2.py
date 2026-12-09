@@ -1,34 +1,46 @@
 #!/usr/bin/env python3
 """
-ENEE 4330 - Final Project, part B.1
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-Torque-vectored Fuzzy Line Tracking for the PiCar-X
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-Dickhut, Davey
-Prichard, Austin
+ENEE 4330 - Fuzzy Line Tracking for the PiCar-X, version 2 (sharp corners)
+Mamdani Type-1 FIS  in Python.
 
-Mamdani Type-1 FIS in Python.
+What is new in v2
+  1. Corner detection from the sensor PATTERN
+       Wide    : tape lies across the bar (total darkness > 1.6)       -> 90 degree corner
+       TwoLegs : both outer sensors dark, middle light                 -> V or acute corner
+  2. Side memory from the sensor pattern (which outer sensor saw tape last),
+     not from the sign of the last error.
+  3. Second fuzzy system: SPEED from |E| and |dE| (slow down when the line is far off or moving fast).
+  4. Corner and search routine instead of "stop after 1.5 s lost":
+       TRACK -> TURN (14 cm forward, full lock toward the remembered side, slow)
+             -> REVERSE (10 cm back, opposite lock) -> TURN ...   a multi point turn near the corner
+       The line is accepted again only when it is centered under the bar and the car has
+       turned at least 40 degrees (dead reckoning), so it does not lock back onto the incoming leg.
+  5. Simulator sensor model: each sensor reads its own distance to the tape polyline,
+     so tape across the bar and two legs under the bar are modeled.
+  6. Test tracks that match the classroom floor: 90, 55 and 25 degree corners.
 
-Modifications from fuzzy_line_fis_v2.py:
-  1. Recasts sensor readings as a 3D Cartesian vector (Left, Center, Right),
-	and treats the Euclidean magnitude of this vector as well as the central
-	direction of the vector as one set of fis inputs. The second set are
-	carried from the previous operational epoch.
-  2. Implements a Mamdani FIS for a 3D torque-vectored rule base, outputting
-  steering angle, left motor power, and right motor power.
+Inputs (steering FIS, unchanged from v1)
+  Line error  E   (-1 to +1)       Left / Center / Right               (+ = line to the right)
+  Error rate  dE  (-3 to +3 1/s)   MovingLeft / Steady / MovingRight
+Output
+  Steering angle  (-30 to +30 deg) HardLeft / Left / Straight / Right / HardRight
 
-Usage:
+Inputs (speed FIS, new)
+  |E|   (0 to 1)       Small / Large
+  |dE|  (0 to 3 1/s)   Slow / Fast
+Output
+  Speed (0 to 100 % of the --power setting)   Slow / Medium / Full
 
-  sudo python3 fuzzy_line_following.py --calibrate       # PiCar-X: record white/black readings
-  sudo python3 fuzzy_line_following.py --robot           # PiCar-X: 3D torque-vectored FIS (default)
-  sudo python3 fuzzy_line_following.py --robot --v2      # PiCar-X: v2 fuzzy tracking for comparison
-  sudo python3 fuzzy_line_following.py --robot --v1      # PiCar-X: v1 behaviour for comparison
-  sudo python3 fuzzy_line_following.py --robot --crisp   # PiCar-X: stock style crisp tracking
-  sudo python3 fuzzy_line_following.py --robot --power 25
-  python3 fuzzy_line_following.py --plot-log line_log.csv
+Usage
+  python3 fuzzy_line_fis_v2.py                        # laptop: worked examples, corner tests, figures
+  sudo python3 fuzzy_line_fis_v2.py --calibrate       # PiCar-X: record white floor and black line readings
+  sudo python3 fuzzy_line_fis_v2.py --robot           # PiCar-X: v2 fuzzy tracking with corner handling
+  sudo python3 fuzzy_line_fis_v2.py --robot --v1      # PiCar-X: v1 behaviour for comparison
+  sudo python3 fuzzy_line_fis_v2.py --robot --crisp   # PiCar-X: stock style crisp tracking
+  sudo python3 fuzzy_line_fis_v2.py --robot --power 35
+  python3 fuzzy_line_fis_v2.py --plot-log line_log.csv
 """
 import argparse
-from collections import deque
 import csv
 import json
 import os
@@ -37,32 +49,7 @@ import time
 import numpy as np
 
 
-# =================================================== Hardware Config
-MOTOR_LEFT_ID = 1        # Motor channel for left rear motor
-MOTOR_RIGHT_ID = 2       # Motor channel for right rear motor
-LEFT_FORWARD_SIGN = 1    # Opposing rear motor mounts on PiCarX require opposite
-RIGHT_FORWARD_SIGN = -1  # 	signs for forward travel.
-
-# Reference speed ratios (relative to PWR_NORMAL = 1.0x base_power)
-PWR_HARD = 100.0
-PWR_NORMAL = 50.0
-PWR_SLOW = 25.0
-PWR_REV_SLOW = -25.0
-PWR_NORMAL_REV = -50.0
-PWR_HARD_REV = -100.0
-
-
-def set_tank_motors(px, left_pw, right_pw):
-    """Set left and right motor powers (%) with clamping and hardware polarity."""
-    if px is None:
-        return
-    left_cmd = float(np.clip(left_pw, -100.0, 100.0)) * LEFT_FORWARD_SIGN
-    right_cmd = float(np.clip(right_pw, -100.0, 100.0)) * RIGHT_FORWARD_SIGN
-    px.set_motor_speed(MOTOR_LEFT_ID, left_cmd)
-    px.set_motor_speed(MOTOR_RIGHT_ID, right_cmd)
-
-
-# ================================================================ Step 1: Mamdani Core
+# ================================================================ Step 1
 def trapmf(x, p):
     """Trapezoidal membership function, p = [a, b, c, d]."""
     a, b, c, d = p
@@ -83,44 +70,17 @@ def fuzzify(x, sets):
 
 
 def mamdani(inputs, input_sets, rules, out_sets, y):
-    """Two-input Mamdani FIS (kept for v1/v2 compatibility)."""
-    mus = [fuzzify(v, s) for v, s in zip(inputs, input_sets)]
-    w = {n: min(mus[0][a], mus[1][b]) for n, a, b, _ in rules}
-    clipped = [np.minimum(w[n], trapmf(y, out_sets[o])) for n, _, _, o in rules]
-    agg = np.max(np.vstack(clipped), axis=0)
-    out = float((y * agg).sum() / agg.sum()) if agg.sum() > 0 else None
+    """Generic two input Mamdani FIS: AND = min, implication = min, aggregation = max, centroid.
+    rules = [(name, set_in_1, set_in_2, set_out), ...]"""
+    mus = [fuzzify(v, s) for v, s in zip(inputs, input_sets)]                    # Step 4
+    w = {n: min(mus[0][a], mus[1][b]) for n, a, b, _ in rules}                    # Step 5
+    clipped = [np.minimum(w[n], trapmf(y, out_sets[o])) for n, _, _, o in rules]  # Step 6
+    agg = np.max(np.vstack(clipped), axis=0)                                      # Step 7
+    out = float((y * agg).sum() / agg.sum()) if agg.sum() > 0 else None           # Step 8
     return out, {"mu": mus, "w": w, "clipped": clipped, "agg": agg}
 
 
-def mamdani_nd(inputs, input_sets, rules, out_sets_list, y_list):
-    """Multi-input, multi-output Mamdani FIS (AND = min, implication = min,
-    aggregation = max, defuzzification = centroid).
-
-    rules = [(name, (in1_lbl, in2_lbl, ...), (out1_lbl, out2_lbl, ...)), ...]
-    Use None for any label that is a wildcard ('don't care').
-    """
-    mus = [fuzzify(v, s) for v, s in zip(inputs, input_sets)]
-    w = {}
-    for name, antecedents, _ in rules:
-        terms = [mus[i][lbl] for i, lbl in enumerate(antecedents) if lbl is not None]
-        w[name] = min(terms) if terms else 0.0
-
-    outputs = []
-    aggs = []
-    for out_idx, (out_sets, y) in enumerate(zip(out_sets_list, y_list)):
-        clipped = [
-            np.minimum(w[name], trapmf(y, out_sets[out_lbls[out_idx]]))
-            for name, _, out_lbls in rules
-        ]
-        agg = np.max(np.vstack(clipped), axis=0)
-        val = float((y * agg).sum() / agg.sum()) if agg.sum() > 0 else None
-        outputs.append(val)
-        aggs.append(agg)
-
-    return outputs, {"mu": mus, "w": w, "aggs": aggs}
-
-
-# ================================================================ Step 2: v1/v2 Steering & Speed FIS
+# ================================================================ Step 2: steering FIS (as v1)
 E_RANGE = (-1.0, 1.0)
 DE_RANGE = (-3.0, 3.0)
 A_RANGE = (-30.0, 30.0)
@@ -144,6 +104,7 @@ ANGLE = {                        # degrees, + = right
 }
 y_angle = np.linspace(A_RANGE[0], A_RANGE[1], 121)   # 0.5 deg steps
 
+# ================================================================ Step 3: steering rules (as v1)
 TABLE = {
     "Left":   {"MovingLeft": "HardLeft", "Steady": "HardLeft", "MovingRight": "Left"},
     "Center": {"MovingLeft": "Left",     "Steady": "Straight", "MovingRight": "Right"},
@@ -156,7 +117,7 @@ for e_set in ["Left", "Center", "Right"]:
 
 
 def evaluate(error, rate, details=False):
-    """v1/v2 steering angle in degrees (+ = right)."""
+    """Steering angle in degrees (+ = right)."""
     error = float(np.clip(error, *E_RANGE))
     rate = float(np.clip(rate, *DE_RANGE))
     a, info = mamdani([error, rate], [ERROR, RATE], RULES, ANGLE, y_angle)
@@ -167,9 +128,10 @@ def evaluate(error, rate, details=False):
     return a
 
 
+# ================================================================ NEW: speed FIS
 ABS_E = {"Small": [0, 0, 0.2, 0.6], "Large": [0.2, 0.6, 1, 1]}
 ABS_DE = {"Slow": [0, 0, 0.5, 2.0], "Fast": [0.5, 2.0, 3, 3]}          # 1/s
-SPEED = {"Slow": [30, 30, 40, 60], "Medium": [40, 60, 60, 80], "Full": [60, 80, 100, 100]}
+SPEED = {"Slow": [30, 30, 40, 60], "Medium": [40, 60, 60, 80], "Full": [60, 80, 100, 100]}  # % of --power
 y_speed = np.linspace(0, 100, 101)
 SPEED_RULES = [
     ("S1", "Small", "Slow", "Full"),
@@ -180,7 +142,7 @@ SPEED_RULES = [
 
 
 def evaluate_speed(error, rate, details=False):
-    """v2 speed as a percent of the base power setting."""
+    """Speed as a percent of the base power setting."""
     ae = float(np.clip(abs(error), 0, 1))
     ar = float(np.clip(abs(rate), 0, 3))
     s, info = mamdani([ae, ar], [ABS_E, ABS_DE], SPEED_RULES, SPEED, y_speed)
@@ -188,148 +150,69 @@ def evaluate_speed(error, rate, details=False):
     return (s, info) if details else s
 
 
-# ================================================================ Step 3: 3D Torque-Vectored FIS
-# Euclidean magnitude ||(Left, Middle, Right)||_2 has range [0, 1.732]:
-#   Off line [0, 0, 0]       -> 0.00  (Low)
-#   Single tape [0, 1, 0]    -> 1.00  (Normal)
-#   90 deg corner [1, 1, 0]  -> 1.41  (High)
-#   Full crossing [1, 1, 1]  -> 1.73  (High)
-MAG_RANGE = (0.0, 1.75)
-DIR_RANGE = (-1.0, 1.0)
-
-MAG_SETS = {
-    "Low":    [0.0,  0.0,  0.07346, 0.6611],
-    "Normal": [0.22, 0.808, 0.955, 1.543],
-    "High":   [1.102, 1.69, 1.75, 1.75],
-}
-DIR_SETS = {
-    "Left":   [-1.0, -1.0, -0.75, -0.125],
-    "Center": [-0.5, -0.0625,  0.0625, 0.5],
-    "Right":  [ 0.125, 0.75, 1.0, 1.0],
-}
-ANGLE_3D = {                     # degrees, + = right
-    "HardLeft":    [-30, -30.83, -29.17, -22.5],
-    "Left":        [-27.5, -20.83, -19.17, -12.5],
-    "SlightLeft":  [-17.5, -10.83, -9.167, -2.5],
-    "Straight":    [-7.5, -0.8333, 0.8333, 7.5],
-    "SlightRight": [2.5, 9.167, 10.83, 17.5],
-    "Right":       [12.5, 19.17, 20.83, 27.5],
-    "HardRight":   [22.5, 29.17, 30.83, 37.5],
-}
-# Motor outputs as multipliers of base_power 
-#(HardRev = -2x, NormRev = -1x, SlowRev = -0.5x,
-# SlowFwd = +0.5x, NormFwd = +1.0x, HardFwd = +2x)
-MOTOR_3D = {
-    "HardRev": [-2, -2, -1.944, -1.5],
-    "NormRev": [-1.833, -1.389, -1.278, -0.8333],
-    "SlowRev": [-1.167, -0.7222, -0.6111, -0.1667],
-    "Stop":	   [-0.5, -0.05556, 0.05556, 0.5],
-    "SlowFwd": [0.1667, 0.6111, 0.7222, 1.167],
-    "NormFwd": [0.8333, 1.278, 1.389, 1.833],
-    "HardFwd": [1.5, 1.944, 2.056, 2.5],
-}
-y_motor = np.linspace(-2.0, 2.0, 161) 	# Motor Output discretization
-
-# Rule format:
-#   (name, (curr_mag, curr_dir, prev_mag, prev_dir), (angle, left_motor, right_motor))
-RULES_3D = [
-
-    ("R1",  ("Low",    None,     "High",   "Left"),   ("HardRight",   "HardRev", "NormFwd")),
-    ("R2",  ("Low",    None,     "High",   "Right"),  ("HardLeft",    "NormFwd", "HardRev")),
-    ("R3",  ("High",   "Left",   "Normal", None),     ("Straight",    "NormRev", "NormFwd")),
-    ("R4",  ("High",   "Right",  "Normal", None),     ("Straight",   "NormFwd", "NormRev")),
-    ("R5",  ("Normal", "Center", None,     "Center"), ("Straight",    "NormFwd", "NormFwd")),
-    ("R6",  ("Normal", "Center", None,     "Right"),  ("SlightLeft",  "SlowFwd", "NormFwd")),
-    ("R7",  ("Normal", "Center", None,     "Left"),   ("SlightRight", "NormFwd", "SlowFwd")),
-    ("R8",  ("Normal", "Right",  None,     "Center"), ("Right",       "NormFwd", "SlowFwd")),
-    ("R9",  ("Normal", "Left",   None,     "Center"), ("Left",        "SlowFwd", "NormFwd")),  # Mirror of R8
-    ("R10", ("Normal", "Left",   None,     "Left"),   ("Left",        "SlowFwd", "NormFwd")),  # Sustained left
-    ("R11", ("Normal", "Right",  None,     "Right"),  ("Right",       "NormFwd", "SlowFwd")),  # Sustained right
-    ("R12", ("Normal", "Left",   None,     "Right"),  ("SlightLeft",  "SlowFwd", "NormFwd")),  # Crossing R -> L
-    ("R13", ("Normal", "Right",  None,     "Left"),   ("SlightRight", "NormFwd", "SlowFwd")),  # Crossing L -> R
-    ("R14", ("Low",    None,     "Normal", "Left"),   ("HardLeft",    "SlowRev", "NormFwd")),  # Plain loss left
-    ("R15", ("Low",    None,     "Normal", "Right"),  ("HardRight",   "NormFwd", "SlowRev")),  # Plain loss right
-    ("R16", ("High",   "Center", "Normal", "Left"),   ("HardLeft",    "SlowRev", "NormFwd")),  # Symmetric corner L
-    ("R17", ("High",   "Center", "Normal", "Right"),  ("HardRight",   "NormFwd", "SlowRev")),  # Symmetric corner R
-    ("R18", ("High",   "Center", "Normal", "Center"), ("Straight",    "SlowFwd", "SlowFwd")),  # Unbiased crossing
-]
+# ================================================================ NEW: torque-vectoring actuation layer
+# The steering FIS above still outputs an angle in A_RANGE (deg, + = right) and the speed FIS
+# still outputs a percent of --power. Tank steering has no servo, so instead of pointing wheels,
+# we convert angle -> a normalized torque-vectoring bias tau in [-1, 1] and mix it into the two
+# motors' speeds. tau = +1 should produce the same "locked hard right" behaviour the old servo
+# code described as +30 deg; it now does it by biasing motor power instead of steering a wheel.
+TV_GAIN = 1.0              # k: how much tau differentiates the two motors; tune once on carpet
+MOTOR_RANGE = (-100.0, 100.0)
+TRACK_WIDTH = 9.5          # cm, LEFT-RIGHT wheel spacing -- MEASURE this; it is not the same
+                           # distance as WHEELBASE below, which is front-rear axle spacing and
+                           # is kept only because the old Ackermann sim math still references it.
+# Calibration placeholders -- fill in after the forward/backward sign test described in the writeup.
+MOTOR_LEFT_ID, MOTOR_RIGHT_ID = 0, 1     # which px.set_motor_speed() index drives which side
+MOTOR_LEFT_SIGN, MOTOR_RIGHT_SIGN = 1.0, 1.0   # flip to -1.0 if that motor spins backwards on + input
 
 
-def sensor_vector_features(dark, last_dir=0.0):
-    """Map calibrated [dL, dM, dR] to (euclidean_mag in [0, 1.732], dir in [-1, +1]).
-
-    Uses centroid direction (dR - dL) / (dL + dM + dR) so a 90 deg left corner
-    [1, 1, 0] yields dir = -0.5 ('Left') rather than tying on the middle sensor.
-    """
-    d = np.asarray(dark, float)
-    mag = float(np.linalg.norm(d))
-    total = float(d.sum())
-    if total < MIN_TOTAL:
-        return mag, float(np.sign(last_dir)) if last_dir != 0 else 0.0
-    direction = float(np.clip((d[2] - d[0]) / total, -1.0, 1.0))
-    return mag, direction
+def angle_to_tau(angle_deg):
+    """Normalize the steering FIS's angle output to tau in [-1, 1], + = bias right."""
+    return float(np.clip(angle_deg / A_RANGE[1], -1.0, 1.0))
 
 
-def evaluate_3d_fis(curr_mag, curr_dir, prev_mag, prev_dir, base_power=25.0, details=False):
-    """Evaluate the 4-input, 3-output 3D torque-vectored Mamdani FIS.
-
-    Returns (angle_deg, left_power, right_power) or ((...), info) if details=True.
-    """
-    inputs = [
-        float(np.clip(curr_mag, *MAG_RANGE)),
-        float(np.clip(curr_dir, *DIR_RANGE)),
-        float(np.clip(prev_mag, *MAG_RANGE)),
-        float(np.clip(prev_dir, *DIR_RANGE)),
-    ]
-    outs, info = mamdani_nd(
-        inputs,
-        [MAG_SETS, DIR_SETS, MAG_SETS, DIR_SETS],
-        RULES_3D,
-        [ANGLE_3D, MOTOR_3D, MOTOR_3D],
-        [y_angle, y_motor, y_motor],
-    )
-    angle = 0.0 if outs[0] is None else outs[0]
-    left_mult = 1.0 if outs[1] is None else outs[1]
-    right_mult = 1.0 if outs[2] is None else outs[2]
-
-    left_pw = float(np.clip(base_power * left_mult, -100.0, 100.0))
-    right_pw = float(np.clip(base_power * right_mult, -100.0, 100.0))
-    if details:
-        return (angle, left_pw, right_pw), info
-    return angle, left_pw, right_pw
+def torque_vectoring_mix(angle_deg, speed_pct, k=TV_GAIN):
+    """(angle_deg, speed_pct) from the two FIS outputs -> (motor_L, motor_R), each in MOTOR_RANGE.
+    tau > 0 (bias right) slows/reverses the right motor and speeds the left one, same convention
+    the old servo code used for +angle = steer right."""
+    tau = angle_to_tau(angle_deg)
+    motor_l = speed_pct * (1.0 + k * tau)
+    motor_r = speed_pct * (1.0 - k * tau)
+    lo, hi = MOTOR_RANGE
+    return float(np.clip(motor_l, lo, hi)), float(np.clip(motor_r, lo, hi))
 
 
-def print_3d_steps(curr_dark, prev_mag, prev_dir, base_power=25.0):
-    """Print a worked step-by-step Mamdani evaluation for a 3D sensor vector."""
-    curr_mag, curr_dir = sensor_vector_features(curr_dark, prev_dir)
-    (ang, l_pw, r_pw), info = evaluate_3d_fis(
-        curr_mag, curr_dir, prev_mag, prev_dir, base_power, details=True
-    )
-    print(
-        "\n=== 3D FIS worked example: dark=%s -> mag=%.2f, dir=%+.2f | prev=(mag=%.2f, dir=%+.2f) ==="
-        % (np.round(curr_dark, 2).tolist(), curr_mag, curr_dir, prev_mag, prev_dir)
-    )
-    names = ["curr_mag", "curr_dir", "prev_mag", "prev_dir"]
-    for nm, mu_dict in zip(names, info["mu"]):
-        parts = ", ".join("%s=%.2f" % (k, v) for k, v in mu_dict.items() if v > 0)
-        print("   %-9s: %s" % (nm, parts or "none"))
-    for rname, ants, outs in RULES_3D:
-        if info["w"][rname] > 0:
-            print(
-                "   %-3s w=%.3f  IF (%s, %s, %s, %s) THEN steer=%s, L=%s, R=%s"
-                % (rname, info["w"][rname], ants[0] or "*", ants[1] or "*",
-                   ants[2] or "*", ants[3] or "*", outs[0], outs[1], outs[2])
-            )
-    print("   Output -> steer=%+.1f deg, L_pw=%+.1f%%, R_pw=%+.1f%%" % (ang, l_pw, r_pw))
-    return ang, l_pw, r_pw
+def print_steps(e, r):
+    a, info = evaluate(e, r, details=True)
+    print("\n=== Steering worked example: Error = %g, Error rate = %g 1/s ===" % (e, r))
+    for k, v in info["mu_e"].items():
+        print("   mu_%-11s(%+.2f)     = %.3f" % (k, e, v))
+    for k, v in info["mu_r"].items():
+        print("   mu_%-11s(%+.2f 1/s) = %.3f" % (k, r, v))
+    for rr in RULES:
+        if info["w"][rr[0]] > 0:
+            print("   %s  w = %.3f  (IF Error is %s AND Rate is %s THEN Steer %s)"
+                  % (rr[0], info["w"][rr[0]], rr[1], rr[2], rr[3]))
+    print("   Steering angle = %+.1f deg" % a)
+    s, si = evaluate_speed(e, r, details=True)
+    print("=== Speed worked example: |E| = %.2f, |dE| = %.2f 1/s ===" % (abs(e), abs(r)))
+    for k, v in si["mu"][0].items():
+        print("   mu_%-6s(|E|)  = %.3f" % (k, v))
+    for k, v in si["mu"][1].items():
+        print("   mu_%-6s(|dE|) = %.3f" % (k, v))
+    for n, a1, b1, o in SPEED_RULES:
+        if si["w"][n] > 0:
+            print("   %s  w = %.3f  (IF |E| is %s AND |dE| is %s THEN Speed %s)" % (n, si["w"][n], a1, b1, o))
+    print("   Speed = %.1f %% of power" % s)
+    return a, s
 
 
 # ================================================================ Sensors
-SENSOR_X = np.array([-2.0, 0.0, 2.0])   # cm, left, middle, right sensor across bar
+SENSOR_X = np.array([-2.0, 0.0, 2.0])   # cm, left, middle, right sensor across the bar
 TAPE_HALF = 0.95                        # cm, half width of 19 mm electrical tape
 FOOT = 0.6                              # cm, sensor footprint radius
 MIN_TOTAL = 0.15                        # total darkness below this = line not seen
-WIDE_TOTAL = 1.6                        # v2 wide-tape threshold
+WIDE_TOTAL = 1.6                        # one tape gives at most 1.0, so above 1.6 = tape across the bar
 
 
 def line_error(dark, last_error=0.0, min_total=MIN_TOTAL):
@@ -352,54 +235,33 @@ def crisp_angle(dark, last_angle=0.0):
     return last_angle
 
 
-# ================================================================ Controller Constants
-WHEELBASE = 9.5        # cm, front-to-rear axle distance
-TRACK_WIDTH = 11.5     # cm, distance between left and right rear wheels
-SENSOR_AHEAD = 12.0    # cm, rear axle to sensor bar
-K_SPEED = 0.9          # cm/s per % power
-K_TORQUE_VEC = 0.45    # differential-drive yaw effectiveness (0.0=pure Ackermann, 1.0=ideal skid-steer)
-SERVO_TAU = 0.08       # s, steering servo lag
-SUB = 10               # integration substeps per control step
-
+# ================================================================ NEW: controller with corner states
 CTRL_DT_V1 = 0.05      # s, v1 control loop
-CTRL_DT_V2 = 0.02      # s, v2 & 3d_rules control loop (50 Hz)
-ALPHA_R = 0.15         # EMA on the error rate (v1/v2)
+CTRL_DT_V2 = 0.02      # s, v2 control loop (sees a 19 mm tape crossing at least once)
+ALPHA_R = 0.15         # EMA on the error rate
 LOST_STOP_V1 = 1.5     # s, v1 stops after this long without the line
-LOST_STOP_3D = 3.0     # s, 3d_rules stops after this long without the line
 
-# 3D sticky memory parameters
-HIGH_MAG_THRESH = 1.18     # ||d||_2 threshold to latch corner regime
-HIGH_MEMORY_WINDOW = 1.0   # s, max time a corner latch stays armed during normal tracking
-DIR_HISTORY_STEPS = 6      # ~0.12 s lookback at 50 Hz for normal-tracking prev_dir
-
-# v2 corner parameters (kept for comparison)
-TURN_POWER = 15.0
-FWD_ARC = 14.0
-REV_ARC = 10.0
-MIN_ROT = 40.0
-MAX_TRIES = 6
-WIDE_COOLDOWN = 0.5
-SETTLE = 1.0
+TURN_POWER = 15.0      # % power while turning at a corner or searching
+FWD_ARC = 14.0         # cm forward at full lock per turn segment
+REV_ARC = 10.0         # cm backward at the opposite lock per reverse segment
+MIN_ROT = 40.0         # deg the car must turn (dead reckoning) after a CORNER PATTERN before it accepts the line
+MAX_TRIES = 6          # forward/reverse cycles (about 450 deg of rotation) before giving up
+WIDE_COOLDOWN = 0.5    # s, ignore corner patterns right after a turn (crossing the tape steeply looks wide)
+SETTLE = 1.0           # s, stay at turning speed after a corner while the car lines up with the new leg
 
 
 class Follower:
-    """One control step per call. mode = '3d_rules', 'v2', 'v1', or 'crisp'."""
+    """One control step per call. mode = 'v2', 'v1' or 'crisp'."""
 
-    def __init__(self, mode="3d_rules", power=25.0, k_speed=K_SPEED):
+    def __init__(self, mode="v2", power=25.0, k_speed=0.9):
         self.mode, self.base, self.k_speed = mode, float(power), k_speed
-        self.dt = CTRL_DT_V2 if mode in ("v2", "3d_rules") else CTRL_DT_V1
+        self.dt = CTRL_DT_V2 if mode == "v2" else CTRL_DT_V1
         self.e_prev, self.rate, self.angle = 0.0, 0.0, 0.0
-        self.side = 0                 # -1 = left, +1 = right, 0 = unknown
+        self.side = 0                 # -1 = line went left, +1 = right, 0 = unknown
         self.state, self.t_state, self.lost, self.tries = "TRACK", 0.0, 0.0, 0
         self.t_last_turn = -10.0
         self.rot, self.min_rot = 0.0, MIN_ROT
         self.events = []
-
-        # 3D FIS sticky state memory
-        self.dir_history = deque([0.0] * DIR_HISTORY_STEPS, maxlen=DIR_HISTORY_STEPS)
-        self.high_latch = False
-        self.high_dir = 0.0
-        self.t_high = -10.0
 
     def _go(self, state, t):
         if state != self.state:
@@ -407,94 +269,11 @@ class Follower:
         self.state, self.t_state = state, t
 
     def step(self, dark, t, dt):
-        """Returns (angle_deg, left_power, right_power, seen)."""
+        """Returns (angle_deg, power_percent, seen). Negative power = reverse. Power 0 + state STOP = done."""
         dark = np.asarray(dark, float)
-        if self.mode == "3d_rules":
-            return self._step_3d_rules(dark, t, dt)
         if self.mode in ("v1", "crisp"):
-            a, pw, seen = self._step_v1(dark, dt)
-            return a, pw, pw, seen
-        a, pw, seen = self._step_v2(dark, t, dt)
-        return a, pw, pw, seen
-
-    # ---------- 3D Torque-Vectored Fuzzy Controller
-    def _step_3d_rules(self, d, t, dt):
-        curr_mag, curr_dir = sensor_vector_features(d, self.side)
-        seen = d.sum() >= MIN_TOTAL
-        two_legs = d[0] > 0.5 and d[2] > 0.5 and d[1] < 0.3
-
-        # Track which outer sensor last saw tape cleanly
-        if d[0] > 0.5 and d[2] < 0.3:
-            self.side = -1
-        elif d[2] > 0.5 and d[0] < 0.3:
-            self.side = +1
-        elif seen and abs(curr_dir) > 0.30 and not two_legs:
-            self.side = -1 if curr_dir < 0 else +1
-
-        is_low = not seen
-        is_high = (curr_mag >= HIGH_MAG_THRESH) or two_legs
-
-        # Safety stop if the line is lost for too long
-        self.lost = self.lost + dt if is_low else 0.0
-        if self.lost > LOST_STOP_3D:
-            self._go("STOP", t)
-            self.angle = 0.0
-            return 0.0, 0.0, 0.0, seen
-
-        # Build effective (curr_mag, curr_dir, prev_mag, prev_dir) using sticky regime memory
-        if is_high:
-            self._go("CORNER", t)
-            self.high_latch = True
-            self.t_high = t
-            eff_curr_mag = max(curr_mag, 1.35) if two_legs else curr_mag
-
-            if two_legs:
-                # Incoming leg was on the last tracked side; turn away from it if known
-                corner_dir = float(-self.side) if self.side != 0 else -1.0
-                self.high_dir = corner_dir
-                eff_curr_dir = corner_dir
-            elif abs(curr_dir) >= 0.15:
-                self.high_dir = curr_dir
-                eff_curr_dir = curr_dir
-            else:
-                if self.high_dir == 0.0:
-                    self.high_dir = float(self.side) if self.side != 0 else -1.0
-                eff_curr_dir = self.high_dir
-
-            # Keep prev_mag latched at 'Normal' so Rules 3 & 4 remain active across the corner
-            eff_prev_mag = 0.90
-            eff_prev_dir = self.dir_history[0]
-
-        elif is_low:
-            self._go("RECOVER", t)
-            eff_curr_mag = curr_mag
-            eff_curr_dir = 0.0
-            if self.high_latch:
-                # Corner overshoot: keep prev_mag latched at 'High' so Rules 1 & 2 persist
-                eff_prev_mag = 1.45
-                eff_prev_dir = self.high_dir if self.high_dir != 0.0 else (float(self.side) or -1.0)
-            else:
-                # Plain line loss without a preceding corner (Rules 14 & 15)
-                eff_prev_mag = 0.90
-                eff_prev_dir = float(self.side) if self.side != 0 else (self.dir_history[0] or -1.0)
-
-        else:
-            # Normal tracking regime (Rules 5-13)
-            # Clear corner latch once the middle sensor cleanly reacquires the tape (or after timeout)
-            if self.high_latch and (d[1] > 0.5 or (t - self.t_high > HIGH_MEMORY_WINDOW)):
-                self.high_latch = False
-            self._go("TRACK", t)
-            eff_curr_mag = curr_mag
-            eff_curr_dir = curr_dir
-            eff_prev_mag = 0.90
-            eff_prev_dir = self.dir_history[0]
-            self.dir_history.append(curr_dir)
-
-        angle, left_pw, right_pw = evaluate_3d_fis(
-            eff_curr_mag, eff_curr_dir, eff_prev_mag, eff_prev_dir, self.base
-        )
-        self.angle = angle
-        return angle, left_pw, right_pw, seen
+            return self._step_v1(dark, dt)
+        return self._step_v2(dark, t, dt)
 
     # ---------- v1 behaviour, kept for comparison
     def _step_v1(self, dark, dt):
@@ -504,11 +283,11 @@ class Follower:
         self.e_prev = e
         self.lost = 0.0 if seen else self.lost + dt
         if self.lost > LOST_STOP_V1:
-            self._go("STOP", 0.0)
+            self.state = "STOP"
             return self.angle, 0.0, seen
         return self.angle, self.base, seen
 
-    # ---------- v2 behaviour, kept for comparison
+    # ---------- v2 behaviour
     def _step_v2(self, d, t, dt):
         total = d.sum()
         seen = total >= MIN_TOTAL
@@ -517,21 +296,22 @@ class Follower:
         lock = A_RANGE[1]
 
         if self.state == "TRACK":
+            # side memory from the pattern: which outer sensor sees tape on its own
             if d[0] > 0.5 and d[2] < 0.3:
                 self.side = -1
             elif d[2] > 0.5 and d[0] < 0.3:
                 self.side = +1
             if (wide or two_legs) and t - self.t_last_turn > WIDE_COOLDOWN:
-                if two_legs:
+                if two_legs:            # the leg we came in on is on the side of the last error
                     self.side = -int(np.sign(self.e_prev)) or self.side or -1
-                else:
+                else:                   # the new leg is on the darker outer side
                     self.side = -1 if d[0] >= d[2] else +1
                 self.tries, self.rot, self.min_rot = 0, 0.0, MIN_ROT
                 self._go("TURN", t)
             elif not seen:
                 if self.side == 0:
                     self.side = int(np.sign(self.e_prev)) or -1
-                self.tries, self.rot, self.min_rot = 0, 0.0, 0.0
+                self.tries, self.rot, self.min_rot = 0, 0.0, 0.0     # plain loss: take the line back at once
                 self._go("TURN", t)
             else:
                 e, _ = line_error(d, self.e_prev)
@@ -544,8 +324,13 @@ class Follower:
                 return self.angle, pw, seen
 
         if self.state in ("TURN", "REVERSE"):
-            v = self.k_speed * (TURN_POWER if self.state == "TURN" else -TURN_POWER)
-            self.rot += abs(np.degrees(v / WHEELBASE * np.tan(np.radians(self.angle)) * dt))
+            # dead reckoning of how far the car has rotated since the corner started (deg)
+            # (differential-drive estimate -- consistent with torque_vectoring_mix, not the old
+            # Ackermann tan(angle)/WHEELBASE formula, since there is no steering servo anymore)
+            pw_turn = TURN_POWER if self.state == "TURN" else -TURN_POWER
+            m_l, m_r = torque_vectoring_mix(self.angle, pw_turn)
+            omega = self.k_speed * (m_r - m_l) / TRACK_WIDTH
+            self.rot += abs(np.degrees(omega * dt))
             centered = seen and d[1] > 0.5 and not wide and not two_legs
             if centered and self.rot >= self.min_rot:
                 e, _ = line_error(d, 0.0)
@@ -561,16 +346,17 @@ class Follower:
             if self.state == "TURN":
                 self.angle = lock * self.side
                 return self.angle, TURN_POWER, seen
-            if self.state == "REVERSE":
+            if self.state == "REVERSE":             # opposite lock while backing up: a multi point turn
                 self.angle = -lock * self.side
                 return self.angle, -TURN_POWER, seen
 
         self.angle = 0.0
-        return 0.0, 0.0, seen
+        return 0.0, 0.0, seen                        # STOP
 
 
-# ================================================================ Tracks & Simulator
+# ================================================================ NEW: track geometry and sensor model
 def arc_track(segs, step=0.5):
+    """Smooth track from straights and arcs: ("S", length) or ("L"/"R", radius, degrees)."""
     x, y, th = 0.0, 0.0, 0.0
     pts = [(x, y)]
     for s in segs:
@@ -588,6 +374,8 @@ def arc_track(segs, step=0.5):
 
 
 def corner_track(interior_deg, turn="L", lead=60.0, tail=70.0):
+    """Straight lead in, one sharp corner with the given interior angle, straight tail.
+    Interior 90 = right angle, 55 = acute corner, 25 = hairpin V (photos IMG_4816, 4817, 4818)."""
     heading = np.radians(180.0 - interior_deg) * (1 if turn == "L" else -1)
     v = np.array([lead, 0.0])
     end = v + tail * np.array([np.cos(heading), np.sin(heading)])
@@ -604,6 +392,7 @@ TRACKS = {
 
 
 def poly_dist(P, poly):
+    """Distance from each point in P (k x 2) to the polyline."""
     A, B = poly[:-1], poly[1:]
     AB = B - A
     L2 = np.maximum((AB ** 2).sum(1), 1e-12)
@@ -615,176 +404,161 @@ def poly_dist(P, poly):
 
 def sensor_points(x, y, th):
     bx, by = x + SENSOR_AHEAD * np.cos(th), y + SENSOR_AHEAD * np.sin(th)
-    rx, ry = np.sin(th), -np.cos(th)
+    rx, ry = np.sin(th), -np.cos(th)                  # unit vector to the car's right
     return np.column_stack([bx + SENSOR_X * rx, by + SENSOR_X * ry]), np.array([bx, by])
 
 
 def darkness(poly, x, y, th):
+    """Each sensor sees darkness from its own distance to the nearest tape."""
     pts, bar = sensor_points(x, y, th)
     d = poly_dist(pts, poly)
     return np.clip((TAPE_HALF + FOOT - d) / (2 * FOOT), 0, 1), bar
 
 
-def simulate(track, mode="3d_rules", power=25.0, t_max=40.0, noise=0.0, seed=0):
-    """Simulate PiCar-X with combined Ackermann + differential torque-vectoring kinematics."""
+# ================================================================ Car model and simulation
+WHEELBASE = 9.5        # cm
+SENSOR_AHEAD = 12.0    # cm from rear axle to the sensor bar
+K_SPEED = 0.9          # cm/s per % power
+SERVO_TAU = 0.08       # s, steering servo lag
+SUB = 10               # integration substeps per control step
+
+
+def simulate(track, mode="v2", power=25.0, t_max=40.0, noise=0.0, seed=0):
     poly = TRACKS[track] if isinstance(track, str) else track
     end = poly[-1]
     ctl = Follower(mode, power, K_SPEED)
-    x, y, th, delta, t = -SENSOR_AHEAD, 0.0, 0.0, 0.0, 0.0
+    x, y, th, t = -SENSOR_AHEAD, 0.0, 0.0, 0.0   # delta/servo lag removed: no steering servo on tank drive
     log, lost = [], 0.0
     result = "timeout"
     rng = np.random.default_rng(seed)
-
     while t < t_max:
         dark, bar = darkness(poly, x, y, th)
         if noise > 0:
             dark = np.clip(dark + rng.uniform(-noise, noise, 3), 0, 1)
-        angle, left_pw, right_pw, seen = ctl.step(dark, t, ctl.dt)
+        angle, pw, seen = ctl.step(dark, t, ctl.dt)
         off = float(poly_dist(bar[None], poly)[0])
         lost += 0.0 if seen else ctl.dt
-        log.append({
-            "t": round(t, 3), "x": x, "y": y, "bx": bar[0], "by": bar[1],
-            "offset": off, "angle": angle, "left_pw": left_pw, "right_pw": right_pw,
-            "power": 0.5 * (left_pw + right_pw), "state": ctl.state, "seen": seen,
-        })
+        log.append({"t": round(t, 3), "x": x, "y": y, "bx": bar[0], "by": bar[1], "offset": off,
+                    "angle": angle, "power": pw, "state": ctl.state, "seen": seen})
         if np.hypot(*(bar - end)) < 4.0:
-            result = "finished"
-            break
+            result = "finished"; break
         if ctl.state == "STOP":
-            result = "stopped (search failed)" if mode == "v2" else "stopped (line lost)"
-            break
+            result = "stopped (line lost)" if mode != "v2" else "stopped (search failed)"; break
         if off > 40:
-            result = "left the track"
-            break
-
+            result = "left the track"; break
         h = ctl.dt / SUB
-        v_left = K_SPEED * left_pw
-        v_right = K_SPEED * right_pw
-        v = 0.5 * (v_left + v_right)
-        omega_diff = ((v_right - v_left) / TRACK_WIDTH) * K_TORQUE_VEC
+        motor_l, motor_r = torque_vectoring_mix(angle, pw)
+        v_l, v_r = K_SPEED * motor_l, K_SPEED * motor_r
+        v = (v_l + v_r) / 2.0
+        omega = (v_r - v_l) / TRACK_WIDTH             # rad/s; matches the old "+ angle turns right" sign
         for _ in range(SUB):
-            delta += (np.radians(angle) - delta) * h / SERVO_TAU
             x += v * np.cos(th) * h
             y += v * np.sin(th) * h
-            omega_ack = -(v / WHEELBASE) * np.tan(delta)   # +delta turns right (-th)
-            th += (omega_ack + omega_diff) * h
+            th += omega * h
         t += ctl.dt
-
     return log, {"result": result, "lost": lost, "events": ctl.events}
 
 
 def metrics(log, info):
     off = np.array([r["offset"] for r in log])
-    return {
-        "result": info["result"],
-        "time": log[-1]["t"],
-        "rms_cm": float(np.sqrt(np.mean(off ** 2))),
-        "max_cm": float(off.max()),
-        "lost_s": info["lost"],
-        "recoveries": sum(1 for e in info["events"] if e[2] in ("REVERSE", "RECOVER")),
-    }
+    return {"result": info["result"], "time": log[-1]["t"],
+            "rms_cm": float(np.sqrt(np.mean(off ** 2))), "max_cm": float(off.max()),
+            "lost_s": info["lost"], "reverses": sum(1 for e in info["events"] if e[2] == "REVERSE")}
 
 
 # ================================================================ Figures
-def make_figures(out="figs_3d"):
+def make_figures(out="figs_v2"):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     os.makedirs(out, exist_ok=True)
-    plt.rcParams.update({"font.size": 11, "axes.grid": True, "grid.alpha": 0.3})
+    plt.rcParams.update({"font.size": 12, "axes.grid": True, "grid.alpha": 0.3})
+    colors = ["#1f77b4", "#ff7f0e", "#2ca02c"]
 
-    # 1. 3D FIS Membership Functions
-    fig, axes = plt.subplots(2, 2, figsize=(13, 8))
-    specs = [
-        ("Vector Magnitude ||d||_2", MAG_SETS, MAG_RANGE),
-        ("Vector Direction", DIR_SETS, DIR_RANGE),
-        ("Steering Angle (deg)", ANGLE_3D, A_RANGE),
-        ("Motor Power Multiplier", MOTOR_3D, (-2.0, 1.2)),
-    ]
-    for ax, (title, sets, rng) in zip(axes.flat, specs):
-        xx = np.linspace(rng[0], rng[1], 501)
-        for k, v in sets.items():
-            ax.plot(xx, trapmf(xx, v), lw=2.2, label=k)
-        ax.set_title(title, fontweight="bold")
-        ax.set_ylim(0, 1.25)
-        ax.set_xlim(*rng)
-        ax.set_ylabel(r"$\mu$")
-        ax.legend(fontsize=8.5, loc="upper center", ncol=3)
-    fig.tight_layout()
-    fig.savefig(f"{out}/fis_3d_mf.png", dpi=160)
-    plt.close(fig)
+    # Speed FIS membership functions
+    fig, axes = plt.subplots(1, 3, figsize=(15, 4))
+    for ax, (title, sets, rng) in zip(axes, [("|E|", ABS_E, (0, 1)), ("|dE| (1/s)", ABS_DE, (0, 3)),
+                                             ("Speed (% of power)", SPEED, (0, 100))]):
+        xx = np.linspace(rng[0], rng[1], 601)
+        for (k, v), c in zip(sets.items(), colors):
+            ax.plot(xx, trapmf(xx, v), lw=2.5, color=c, label="%s %s" % (k, v))
+        ax.set_title(title, fontweight="bold"); ax.set_ylim(0, 1.35); ax.set_xlim(*rng)
+        ax.legend(fontsize=9, loc="upper center", ncol=2)
+    axes[0].set_ylabel(r"$\mu$")
+    fig.tight_layout(); fig.savefig(f"{out}/speed_mf.png", dpi=160); plt.close(fig)
 
-    # 2. Corner Runs: v1 vs v2 vs 3d_rules
+    # Speed surface
+    from mpl_toolkits.mplot3d import Axes3D  # noqa: F401
+    E, R = np.meshgrid(np.linspace(0, 1, 41), np.linspace(0, 3, 41))
+    Z = np.vectorize(evaluate_speed)(E, R)
+    fig = plt.figure(figsize=(7.5, 6))
+    ax = fig.add_subplot(111, projection="3d")
+    ax.plot_surface(E, R, Z, cmap="viridis", edgecolor="none")
+    ax.set_xlabel("|E|"); ax.set_ylabel("|dE| (1/s)"); ax.set_zlabel("Speed (%)")
+    ax.view_init(elev=28, azim=-130)
+    fig.savefig(f"{out}/speed_surface.png", dpi=160, bbox_inches="tight", pad_inches=0.25); plt.close(fig)
+
+    # Sensor patterns at the three corners (bar just reaching the corner)
+    fig, axes = plt.subplots(1, 3, figsize=(15, 4.6))
+    for ax, name in zip(axes, ["90 deg corner", "55 deg acute corner", "25 deg hairpin V"]):
+        poly = TRACKS[name]
+        vx = poly[1, 0]
+        ax.plot(poly[:, 0], poly[:, 1], color="k", lw=11, alpha=0.85, solid_capstyle="butt")
+        for xb, c in [(vx - 6, "#2ca02c"), (vx - 1.0, "#d62728")]:
+            dark, _ = darkness(poly, xb - SENSOR_AHEAD, 0.0, 0.0)
+            ax.plot([xb, xb], [-2.6, 2.6], color=c, lw=2)
+            for sx, dk in zip(SENSOR_X, dark):
+                ax.scatter([xb], [-sx], s=120, color=c, edgecolor="k", zorder=5)
+                ax.annotate("%.1f" % dk, (xb, -sx), textcoords="offset points", xytext=(6, -4),
+                            fontsize=10, color=c, fontweight="bold")
+        ax.set_xlim(vx - 14, vx + 6); ax.set_ylim(-6, 14); ax.set_aspect("equal")
+        ax.set_title(name, fontweight="bold"); ax.set_xlabel("x (cm), car drives to the right")
+    fig.tight_layout(); fig.savefig(f"{out}/corner_patterns.png", dpi=160); plt.close(fig)
+
+    # Corner runs: v1 vs v2
     names = ["90 deg corner", "55 deg acute corner", "25 deg hairpin V"]
     fig, axes = plt.subplots(1, 3, figsize=(16, 6))
     for ax, name in zip(axes, names):
         poly = TRACKS[name]
         ax.plot(poly[:, 0], poly[:, 1], color="k", lw=8, alpha=0.2, label="Tape")
-        for mode, lbl, c in [
-            ("v1", "v1 fuzzy", "#d62728"),
-            ("v2", "v2 corners", "#1f77b4"),
-            ("3d_rules", "3D torque-vec", "#2ca02c"),
-        ]:
+        for mode, c in [("v1", "#d62728"), ("v2", "#1f77b4")]:
             log, info = simulate(name, mode, 25)
             ax.plot([r["bx"] for r in log], [r["by"] for r in log], color=c, lw=2,
-                    label="%s: %s" % (lbl, info["result"]))
-            ax.plot(log[-1]["bx"], log[-1]["by"], "o", color=c, ms=7)
-        ax.set_aspect("equal")
-        ax.set_title(name, fontweight="bold")
-        ax.set_xlabel("x (cm)")
-        ax.legend(loc="lower left", fontsize=8.5)
-        ax.set_xlim(-5, 95)
-        ax.set_ylim(-35, 75)
-    axes[0].set_ylabel("y (cm), path of sensor bar")
-    fig.tight_layout()
-    fig.savefig(f"{out}/corner_runs.png", dpi=160, bbox_inches="tight")
-    plt.close(fig)
+                    label="%s: %s" % ("v1 fuzzy" if mode == "v1" else "v2 fuzzy + corners", info["result"]))
+            ax.plot(log[-1]["bx"], log[-1]["by"], "o", color=c, ms=8)
+        ax.set_aspect("equal"); ax.set_title(name, fontweight="bold")
+        ax.set_xlabel("x (cm)"); ax.legend(loc="lower left", fontsize=9.5)
+        ax.set_xlim(-5, 95); ax.set_ylim(-35, 75)
+    axes[0].set_ylabel("y (cm), path of the sensor bar")
+    fig.tight_layout(); fig.savefig(f"{out}/corner_runs.png", dpi=160, bbox_inches="tight"); plt.close(fig)
 
-    # 3. 90 deg Corner Time Trace for 3d_rules
-    log, _ = simulate("90 deg corner", "3d_rules", 25)
+    # Time trace for the hairpin with states
+    log, info = simulate("25 deg hairpin V", "v2", 25)
     t = [r["t"] for r in log]
-    fig, axes = plt.subplots(3, 1, figsize=(12, 7), sharex=True)
-    axes[0].plot(t, [r["offset"] for r in log], lw=2)
-    axes[0].set_ylabel("Offset (cm)")
-    axes[1].plot(t, [r["angle"] for r in log], lw=2, color="#d62728")
-    axes[1].set_ylabel("Steer (deg)")
-    axes[2].plot(t, [r["left_pw"] for r in log], lw=2, label="Left motor")
-    axes[2].plot(t, [r["right_pw"] for r in log], lw=2, ls="--", label="Right motor")
-    axes[2].set_ylabel("Motor Power (%)")
+    fig, axes = plt.subplots(3, 1, figsize=(12, 6.6), sharex=True)
+    axes[0].plot(t, [r["offset"] for r in log], lw=2); axes[0].set_ylabel("Offset (cm)")
+    axes[1].plot(t, [r["angle"] for r in log], lw=2, color="#d62728"); axes[1].set_ylabel("Steer (deg)")
+    axes[2].plot(t, [r["power"] for r in log], lw=2, color="#2ca02c"); axes[2].set_ylabel("Power (%)")
     axes[2].set_xlabel("Time (s)")
-    axes[2].legend(loc="lower right")
-    shade = {"CORNER": "#ffe8cc", "RECOVER": "#f6d2d2"}
+    shade = {"TURN": "#ffe8cc", "REVERSE": "#f6d2d2"}
     for ax in axes:
         start = None
         for i, r in enumerate(log + [{"state": "END", "t": t[-1]}]):
             if start is not None and r["state"] != log[start]["state"]:
                 st = log[start]["state"]
                 if st in shade:
-                    ax.axvspan(log[start]["t"], r["t"], color=shade[st], alpha=0.85, lw=0)
+                    ax.axvspan(log[start]["t"], r["t"], color=shade[st], alpha=0.9, lw=0)
                 start = None
             if start is None and r["state"] in shade:
                 start = i
-    axes[0].set_title("90 deg corner, 3D Torque-Vectored FIS (orange = CORNER, red = RECOVER)",
-                      fontweight="bold")
-    fig.tight_layout()
-    fig.savefig(f"{out}/corner_trace_3d.png", dpi=160)
-    plt.close(fig)
+    axes[0].set_title("25 deg hairpin, v2 at 25% power (orange = TURN, red = REVERSE)", fontweight="bold")
+    fig.tight_layout(); fig.savefig(f"{out}/hairpin_trace.png", dpi=160); plt.close(fig)
 
     print("Figures saved in ./%s/" % out)
 
 
-# ================================================================ Robot Execution
+# ================================================================ Robot
 CAL_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "grayscale_cal.json")
-
-
-def check_calibration(white, black):
-    ok = True
-    for name, w, b in zip(["left", "middle", "right"], white, black):
-        if w - b < 100:
-            print("WARNING: %s sensor: white %.0f, black %.0f. Too little contrast. "
-                  "Check the tape and recalibrate." % (name, w, b))
-            ok = False
-    return ok
 
 
 def calibrate():
@@ -797,7 +571,7 @@ def calibrate():
 
     input("Place ALL THREE sensors over the white floor, then press Enter ")
     white = avg()
-    input("Place ALL THREE sensors over the black tape (use a corner where tape overlaps), then press Enter ")
+    input("Place ALL THREE sensors over the black tape (use a corner where the tape overlaps), then press Enter ")
     black = avg()
     json.dump({"white": white, "black": black}, open(CAL_FILE, "w"), indent=2)
     print("white =", [round(v) for v in white], " black =", [round(v) for v in black])
@@ -805,21 +579,31 @@ def calibrate():
     check_calibration(white, black)
 
 
+def check_calibration(white, black):
+    ok = True
+    for name, w, b in zip(["left", "middle", "right"], white, black):
+        if w - b < 100:
+            print("WARNING: %s sensor: white %.0f, black %.0f. Too little contrast. "
+                  "Check the tape and recalibrate." % (name, w, b))
+            ok = False
+    return ok
+
+
 def load_calibration():
     if not os.path.exists(CAL_FILE):
         print("No grayscale calibration found (%s)." % CAL_FILE)
         ans = input("Calibrate now? [Y/n] ").strip().lower()
         if ans not in ("", "y", "yes"):
-            raise SystemExit("Run first:  sudo python3 fuzzy_line_following.py --calibrate")
+            raise SystemExit("Run first:  sudo python3 fuzzy_line_fis_v2.py --calibrate")
         calibrate()
     cal = json.load(open(CAL_FILE))
     white, black = np.array(cal["white"], float), np.array(cal["black"], float)
     if not check_calibration(white, black):
-        raise SystemExit("Calibration is not usable. Run:  sudo python3 fuzzy_line_following.py --calibrate")
+        raise SystemExit("Calibration is not usable. Run:  sudo python3 fuzzy_line_fis_v2.py --calibrate")
     return white, black
 
 
-def run_robot(mode="3d_rules", power=25.0, log_file="line_log.csv"):
+def run_robot(mode="v2", power=25.0, log_file="line_log.csv"):
     from picarx import Picarx
     px = Picarx()
     white, black = load_calibration()
@@ -832,7 +616,7 @@ def run_robot(mode="3d_rules", power=25.0, log_file="line_log.csv"):
     t0 = last = time.time()
     with open(log_file, "w", newline="") as fh:
         wr = csv.writer(fh)
-        wr.writerow(["t", "dL", "dM", "dR", "angle", "left_pw", "right_pw", "state", "controller"])
+        wr.writerow(["t", "dL", "dM", "dR", "angle", "power", "motor_L", "motor_R", "state", "controller"])
         try:
             while True:
                 dark = read_dark()
@@ -840,28 +624,28 @@ def run_robot(mode="3d_rules", power=25.0, log_file="line_log.csv"):
                 dt = max(now - last, 1e-3)
                 last = now
                 t = now - t0
-                angle, left_pw, right_pw, _ = ctl.step(dark, t, dt)
+                angle, pw, _ = ctl.step(dark, t, dt)
                 if ctl.state == "STOP":
                     print("line not found, stopping")
                     break
-
-                px.set_dir_servo_angle(angle)
-                set_tank_motors(px, left_pw, right_pw)
-
+                motor_l, motor_r = torque_vectoring_mix(angle, pw)
+                px.set_motor_speed(MOTOR_LEFT_ID, MOTOR_LEFT_SIGN * motor_l)
+                px.set_motor_speed(MOTOR_RIGHT_ID, MOTOR_RIGHT_SIGN * motor_r)
                 wr.writerow([round(t, 3)] + [round(v, 3) for v in dark] +
-                            [round(angle, 1), round(left_pw, 1), round(right_pw, 1), ctl.state, mode])
-                print("t=%5.2f  dark=%s  %-7s angle=%+5.1f  L_pw=%+5.1f R_pw=%+5.1f"
-                      % (t, np.round(dark, 2), ctl.state, angle, left_pw, right_pw))
+                            [round(angle, 1), round(pw, 1), round(motor_l, 1), round(motor_r, 1),
+                             ctl.state, mode])
+                print("t=%5.2f  dark=%s  %-7s angle=%+5.1f  power=%5.1f  L=%+6.1f R=%+6.1f"
+                      % (t, np.round(dark, 2), ctl.state, angle, pw, motor_l, motor_r))
                 time.sleep(ctl.dt)
         except KeyboardInterrupt:
             pass
         finally:
-            px.stop()
-            px.set_dir_servo_angle(0)
+            px.set_motor_speed(MOTOR_LEFT_ID, 0)
+            px.set_motor_speed(MOTOR_RIGHT_ID, 0)
             print("log saved to %s" % log_file)
 
 
-def plot_log(path, out="figs_3d"):
+def plot_log(path, out="figs_v2"):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -870,21 +654,12 @@ def plot_log(path, out="figs_3d"):
     fig, axes = plt.subplots(3, 1, figsize=(11, 7), sharex=True)
     for k, lbl in zip(["dL", "dM", "dR"], ["left", "middle", "right"]):
         axes[0].plot(t, [float(r[k]) for r in rows], lw=1.8, label=lbl)
-    axes[0].set_ylabel("Darkness")
-    axes[0].legend(loc="upper right")
-    axes[1].plot(t, [float(r["angle"]) for r in rows], lw=2, color="#d62728")
-    axes[1].set_ylabel("Angle (deg)")
-    if "left_pw" in rows[0] and "right_pw" in rows[0]:
-        axes[2].plot(t, [float(r["left_pw"]) for r in rows], lw=2, label="left_pw")
-        axes[2].plot(t, [float(r["right_pw"]) for r in rows], lw=2, ls="--", label="right_pw")
-        axes[2].legend(loc="lower right")
-    else:
-        axes[2].plot(t, [float(r["power"]) for r in rows], lw=2, color="#2ca02c")
-    axes[2].set_ylabel("Power (%)")
+    axes[0].set_ylabel("Darkness"); axes[0].legend(loc="upper right")
+    axes[1].plot(t, [float(r["angle"]) for r in rows], lw=2, color="#d62728"); axes[1].set_ylabel("Angle (deg)")
+    axes[2].plot(t, [float(r["power"]) for r in rows], lw=2, color="#2ca02c"); axes[2].set_ylabel("Power (%)")
     axes[2].set_xlabel("Time (s)")
     os.makedirs(out, exist_ok=True)
-    fig.tight_layout()
-    fig.savefig(f"{out}/robot_run.png", dpi=160)
+    fig.tight_layout(); fig.savefig(f"{out}/robot_run.png", dpi=160)
     print("saved %s/robot_run.png" % out)
 
 
@@ -893,21 +668,13 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--calibrate", action="store_true")
     ap.add_argument("--robot", action="store_true")
-    ap.add_argument("--rules3d", action="store_true", help="3D torque-vectored FIS (default)")
-    ap.add_argument("--v2", action="store_true", help="v2 fuzzy corner controller")
-    ap.add_argument("--v1", action="store_true", help="v1 fuzzy controller")
-    ap.add_argument("--crisp", action="store_true", help="stock crisp controller")
+    ap.add_argument("--v1", action="store_true", help="v1 fuzzy behaviour (stop after 1.5 s lost)")
+    ap.add_argument("--crisp", action="store_true")
     ap.add_argument("--power", type=float, default=25.0)
     ap.add_argument("--plot-log")
     ap.add_argument("--no-figs", action="store_true")
     args = ap.parse_args()
-
-    mode = (
-        "crisp" if args.crisp
-        else "v1" if args.v1
-        else "v2" if args.v2
-        else "3d_rules"
-    )
+    mode = "crisp" if args.crisp else "v1" if args.v1 else "v2"
 
     if args.calibrate:
         calibrate()
@@ -916,22 +683,17 @@ if __name__ == "__main__":
     elif args.plot_log:
         plot_log(args.plot_log)
     else:
-        # Worked examples exercising key rules (R5, R3, R1, R8)
-        print_3d_steps([0.0, 1.0, 0.0], prev_mag=1.0, prev_dir=0.0, base_power=args.power)
-        print_3d_steps([1.0, 1.0, 0.0], prev_mag=1.0, prev_dir=0.0, base_power=args.power)
-        print_3d_steps([0.0, 0.0, 0.0], prev_mag=1.4, prev_dir=-0.5, base_power=args.power)
-        print_3d_steps([0.0, 0.3, 0.9], prev_mag=1.0, prev_dir=0.0, base_power=args.power)
-
+        print_steps(0.2, -0.8)
+        print_steps(0.7, 2.0)
         print("\nCorner tests (19 mm tape, simulated PiCar-X)")
-        print("  %-20s %5s  %-8s %-24s %6s %7s %6s %4s"
-              % ("track", "power", "ctrl", "result", "time_s", "rms_cm", "lost_s", "rec"))
+        print("  %-20s %5s  %-6s %-24s %6s %7s %6s %4s"
+              % ("track", "power", "ctrl", "result", "time_s", "rms_cm", "lost_s", "rev"))
         for name in TRACKS:
             for pw in (25, 40):
-                for mode_ in ("v1", "v2", "3d_rules"):
+                for mode_ in ("crisp", "v1", "v2"):
                     log, info = simulate(name, mode_, pw)
                     m = metrics(log, info)
-                    print("  %-20s %5d  %-8s %-24s %6.1f %7.2f %6.2f %4d"
-                          % (name, pw, mode_, m["result"], m["time"],
-                             m["rms_cm"], m["lost_s"], m["recoveries"]))
+                    print("  %-20s %5d  %-6s %-24s %6.1f %7.2f %6.2f %4d"
+                          % (name, pw, mode_, m["result"], m["time"], m["rms_cm"], m["lost_s"], m["reverses"]))
         if not args.no_figs:
             make_figures()
