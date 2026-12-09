@@ -157,7 +157,10 @@ def evaluate_speed(error, rate, details=False):
 # still points the front wheels to `angle` (Ackermann), and torque_vectoring_mix additionally
 # biases the two rear motors' speeds off the same angle, adding extra yaw rate on top of the
 # steered turn (same idea as a rear torque-vectoring diff assisting a steered front axle).
-TV_GAIN = 1.0              						# k: how much tau differentiates the two motors
+TV_GAIN = 1.0              						# k during TRACK: modest angles, no conflict with the servo
+TV_GAIN_RECOVERY = 0.0     						# k during TURN/REVERSE: full-lock maneuver, Ackermann only --
+                           						# full-strength TV here fights the locked front wheels for
+                           						# grip instead of adding to the turn (see writeup/log notes)
 MOTOR_RANGE = (-100.0, 100.0)
 TRACK_WIDTH = 11.5          					# cm, left-right wheel spacing
 MOTOR_LEFT_ID, MOTOR_RIGHT_ID = 1, 2     		# which px.set_motor_speed() index drives which side
@@ -326,7 +329,7 @@ class Follower:
             # (differential-drive estimate -- consistent with torque_vectoring_mix, not the old
             # Ackermann tan(angle)/WHEELBASE formula, since there is no steering servo anymore)
             pw_turn = TURN_POWER if self.state == "TURN" else -TURN_POWER
-            m_l, m_r = torque_vectoring_mix(self.angle, pw_turn)
+            m_l, m_r = torque_vectoring_mix(self.angle, pw_turn, k=TV_GAIN_RECOVERY)
             v = self.k_speed * pw_turn
             omega_ackermann = -v / WHEELBASE * np.tan(np.radians(self.angle))   # + angle turns right
             omega_tv = self.k_speed * (m_r - m_l) / TRACK_WIDTH                 # already turns right for + angle
@@ -447,7 +450,8 @@ def simulate(track, mode="v2", power=25.0, t_max=40.0, noise=0.0, seed=0):
         if off > 40:
             result = "left the track"; break
         h = ctl.dt / SUB
-        motor_l, motor_r = torque_vectoring_mix(angle, pw)
+        tv_k = TV_GAIN if ctl.state == "TRACK" else TV_GAIN_RECOVERY
+        motor_l, motor_r = torque_vectoring_mix(angle, pw, k=tv_k)
         v_l, v_r = K_SPEED * motor_l, K_SPEED * motor_r
         v = (v_l + v_r) / 2.0                         # torque vectoring is speed-neutral on average
         omega_tv = (v_r - v_l) / TRACK_WIDTH           # rad/s, differential-assist contribution
@@ -631,7 +635,8 @@ def run_robot(mode="v2", power=25.0, log_file="line_log.csv"):
                     print("line not found, stopping")
                     break
                 px.set_dir_servo_angle(angle)
-                motor_l, motor_r = torque_vectoring_mix(angle, pw)
+                tv_k = TV_GAIN if ctl.state == "TRACK" else TV_GAIN_RECOVERY
+                motor_l, motor_r = torque_vectoring_mix(angle, pw, k=tv_k)
                 px.set_motor_speed(MOTOR_LEFT_ID, MOTOR_LEFT_SIGN * motor_l)
                 px.set_motor_speed(MOTOR_RIGHT_ID, MOTOR_RIGHT_SIGN * motor_r)
                 wr.writerow([round(t, 3)] + [round(v, 3) for v in dark] +
