@@ -157,7 +157,7 @@ def evaluate_speed(error, rate, details=False):
 # still points the front wheels to `angle` (Ackermann), and torque_vectoring_mix additionally
 # biases the two rear motors' speeds off the same angle, adding extra yaw rate on top of the
 # steered turn (same idea as a rear torque-vectoring diff assisting a steered front axle).
-TV_GAIN = 1.0              						# k during TRACK: modest angles, no conflict with the servo
+TV_GAIN = 0.2              						# k during TRACK: modest angles, no conflict with the servo
 TV_GAIN_RECOVERY = 0.0     						# k during TURN/REVERSE: full-lock maneuver, Ackermann only --
                            						# full-strength TV here fights the locked front wheels for
                            						# grip instead of adding to the turn (see writeup/log notes)
@@ -333,7 +333,7 @@ class Follower:
             v = self.k_speed * pw_turn
             omega_ackermann = -v / WHEELBASE * np.tan(np.radians(self.angle))   # + angle turns right
             omega_tv = self.k_speed * (m_r - m_l) / TRACK_WIDTH                 # already turns right for + angle
-            self.rot += abs(np.degrees(omega_ackermann + omega_tv))
+            self.rot += abs(np.degrees((omega_ackermann + omega_tv) * dt))
             centered = seen and d[1] > 0.5 and not wide and not two_legs
             if centered and self.rot >= self.min_rot:
                 e, _ = line_error(d, 0.0)
