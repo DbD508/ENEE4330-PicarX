@@ -152,10 +152,11 @@ def evaluate_speed(error, rate, details=False):
 
 # ================================ NEW: torque-vectoring actuation layer
 # The steering FIS above still outputs an angle in A_RANGE (deg, + = right) and the speed FIS
-# still outputs a percent of --power. Tank steering has no servo, so instead of pointing wheels,
-# we convert angle -> a normalized torque-vectoring bias tau in [-1, 1] and mix it into the two
-# motors' speeds. tau = +1 should produce the same "locked hard right" behaviour the old servo
-# code described as +30 deg; it now does it by biasing motor power instead of steering a wheel.
+# still outputs a percent of --power. The car has BOTH a front steering servo AND independently
+# vectorable rear motors, so the two work together rather than one replacing the other: the servo
+# still points the front wheels to `angle` (Ackermann), and torque_vectoring_mix additionally
+# biases the two rear motors' speeds off the same angle, adding extra yaw rate on top of the
+# steered turn (same idea as a rear torque-vectoring diff assisting a steered front axle).
 TV_GAIN = 1.0              						# k: how much tau differentiates the two motors
 MOTOR_RANGE = (-100.0, 100.0)
 TRACK_WIDTH = 11.5          					# cm, left-right wheel spacing
@@ -326,8 +327,10 @@ class Follower:
             # Ackermann tan(angle)/WHEELBASE formula, since there is no steering servo anymore)
             pw_turn = TURN_POWER if self.state == "TURN" else -TURN_POWER
             m_l, m_r = torque_vectoring_mix(self.angle, pw_turn)
-            omega = self.k_speed * (m_r - m_l) / TRACK_WIDTH
-            self.rot += abs(np.degrees(omega * dt))
+            v = self.k_speed * pw_turn
+            omega_ackermann = -v / WHEELBASE * np.tan(np.radians(self.angle))   # + angle turns right
+            omega_tv = self.k_speed * (m_r - m_l) / TRACK_WIDTH                 # already turns right for + angle
+            self.rot += abs(np.degrees(omega_ackermann + omega_tv))
             centered = seen and d[1] > 0.5 and not wide and not two_legs
             if centered and self.rot >= self.min_rot:
                 e, _ = line_error(d, 0.0)
@@ -424,7 +427,7 @@ def simulate(track, mode="v2", power=25.0, t_max=40.0, noise=0.0, seed=0):
     poly = TRACKS[track] if isinstance(track, str) else track
     end = poly[-1]
     ctl = Follower(mode, power, K_SPEED)
-    x, y, th, t = -SENSOR_AHEAD, 0.0, 0.0, 0.0   # delta/servo lag removed: no steering servo on tank drive
+    x, y, th, delta, t = -SENSOR_AHEAD, 0.0, 0.0, 0.0, 0.0   # delta = actual (lagged) servo angle, rad
     log, lost = [], 0.0
     result = "timeout"
     rng = np.random.default_rng(seed)
@@ -446,12 +449,14 @@ def simulate(track, mode="v2", power=25.0, t_max=40.0, noise=0.0, seed=0):
         h = ctl.dt / SUB
         motor_l, motor_r = torque_vectoring_mix(angle, pw)
         v_l, v_r = K_SPEED * motor_l, K_SPEED * motor_r
-        v = (v_l + v_r) / 2.0
-        omega = (v_r - v_l) / TRACK_WIDTH             # rad/s; matches the old "+ angle turns right" sign
+        v = (v_l + v_r) / 2.0                         # torque vectoring is speed-neutral on average
+        omega_tv = (v_r - v_l) / TRACK_WIDTH           # rad/s, differential-assist contribution
         for _ in range(SUB):
+            delta += (np.radians(angle) - delta) * h / SERVO_TAU    # servo catching up to commanded angle
+            omega_ackermann = -v / WHEELBASE * np.tan(delta)        # + angle turns right (matches v1)
             x += v * np.cos(th) * h
             y += v * np.sin(th) * h
-            th += omega * h
+            th += (omega_ackermann + omega_tv) * h
         t += ctl.dt
     return log, {"result": result, "lost": lost, "events": ctl.events}
 
@@ -625,6 +630,7 @@ def run_robot(mode="v2", power=25.0, log_file="line_log.csv"):
                 if ctl.state == "STOP":
                     print("line not found, stopping")
                     break
+                px.set_dir_servo_angle(angle)
                 motor_l, motor_r = torque_vectoring_mix(angle, pw)
                 px.set_motor_speed(MOTOR_LEFT_ID, MOTOR_LEFT_SIGN * motor_l)
                 px.set_motor_speed(MOTOR_RIGHT_ID, MOTOR_RIGHT_SIGN * motor_r)
@@ -639,6 +645,7 @@ def run_robot(mode="v2", power=25.0, log_file="line_log.csv"):
         finally:
             px.set_motor_speed(MOTOR_LEFT_ID, 0)
             px.set_motor_speed(MOTOR_RIGHT_ID, 0)
+            px.set_dir_servo_angle(0)
             print("log saved to %s" % log_file)
 
 
