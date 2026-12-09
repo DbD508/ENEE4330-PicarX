@@ -150,20 +150,17 @@ def evaluate_speed(error, rate, details=False):
     return (s, info) if details else s
 
 
-# ================================================================ NEW: torque-vectoring actuation layer
+# ================================ NEW: torque-vectoring actuation layer
 # The steering FIS above still outputs an angle in A_RANGE (deg, + = right) and the speed FIS
 # still outputs a percent of --power. Tank steering has no servo, so instead of pointing wheels,
 # we convert angle -> a normalized torque-vectoring bias tau in [-1, 1] and mix it into the two
 # motors' speeds. tau = +1 should produce the same "locked hard right" behaviour the old servo
 # code described as +30 deg; it now does it by biasing motor power instead of steering a wheel.
-TV_GAIN = 1.0              # k: how much tau differentiates the two motors; tune once on carpet
+TV_GAIN = 1.0              						# k: how much tau differentiates the two motors
 MOTOR_RANGE = (-100.0, 100.0)
-TRACK_WIDTH = 9.5          # cm, LEFT-RIGHT wheel spacing -- MEASURE this; it is not the same
-                           # distance as WHEELBASE below, which is front-rear axle spacing and
-                           # is kept only because the old Ackermann sim math still references it.
-# Calibration placeholders -- fill in after the forward/backward sign test described in the writeup.
-MOTOR_LEFT_ID, MOTOR_RIGHT_ID = 0, 1     # which px.set_motor_speed() index drives which side
-MOTOR_LEFT_SIGN, MOTOR_RIGHT_SIGN = 1.0, 1.0   # flip to -1.0 if that motor spins backwards on + input
+TRACK_WIDTH = 11.5          					# cm, left-right wheel spacing
+MOTOR_LEFT_ID, MOTOR_RIGHT_ID = 1, 2     		# which px.set_motor_speed() index drives which side
+MOTOR_LEFT_SIGN, MOTOR_RIGHT_SIGN = 1.0, -1.0   # Right motor is mounted physically opposite from left
 
 
 def angle_to_tau(angle_deg):
@@ -235,7 +232,7 @@ def crisp_angle(dark, last_angle=0.0):
     return last_angle
 
 
-# ================================================================ NEW: controller with corner states
+# ================================== NEW: controller with corner states
 CTRL_DT_V1 = 0.05      # s, v1 control loop
 CTRL_DT_V2 = 0.02      # s, v2 control loop (sees a 19 mm tape crossing at least once)
 ALPHA_R = 0.15         # EMA on the error rate
