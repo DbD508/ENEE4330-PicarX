@@ -151,17 +151,10 @@ def evaluate_speed(error, rate, details=False):
 
 
 # ================================ NEW: torque-vectoring actuation layer
-# The steering FIS above still outputs an angle in A_RANGE (deg, + = right) and the speed FIS
-# still outputs a percent of --power. The car has BOTH a front steering servo AND independently
-# vectorable rear motors, so the two work together rather than one replacing the other: the servo
-# still points the front wheels to `angle` (Ackermann), and torque_vectoring_mix additionally
-# biases the two rear motors' speeds off the same angle, adding extra yaw rate on top of the
-# steered turn (same idea as a rear torque-vectoring diff assisting a steered front axle).
-TV_GAIN = 0.8              						# k during TRACK: modest angles, no conflict with the servo
-TV_GAIN_RECOVERY = 0.8     						# k during TURN/REVERSE: full-lock maneuver, Ackermann only --
-                           						# full-strength TV here fights the locked front wheels for
-                           						# grip instead of adding to the turn (see writeup/log notes)
-MOTOR_RANGE = (-100.0, 100.0)
+TV_GAIN = 0.8              						# k during TRACK
+TV_GAIN_RECOVERY = 0.8     						# k during TURN/REVERSE
+
+MOTOR_RANGE = (-100.0, 100.0)					# Shadows picarx API hardware clamping
 TRACK_WIDTH = 11.5          					# cm, left-right wheel spacing
 MOTOR_LEFT_ID, MOTOR_RIGHT_ID = 1, 2     		# which px.set_motor_speed() index drives which side
 MOTOR_LEFT_SIGN, MOTOR_RIGHT_SIGN = 1.0, -1.0   # Right motor is mounted physically opposite from left
